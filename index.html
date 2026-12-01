@@ -579,11 +579,23 @@ async function api(method,table,body,query,extraHeaders){
 const PAGE=1000;
 async function _getPage(table,query,sep,off){
   const hdrs=Object.assign({},H,{'Prefer':'count=exact'});
-  const r=await fetch(`${SUPA_URL}/rest/v1/${table}${query}${sep}limit=${PAGE}&offset=${off}`,{method:'GET',headers:hdrs});
+  const url=`${SUPA_URL}/rest/v1/${table}${query}${sep}limit=${PAGE}&offset=${off}`;
+  // Reintento ante cortes de red ("Failed to fetch"): hasta 3 intentos (0s, 0,8s, 2s).
+  // Solo se reintenta la falla de red; un error que devuelve el servidor se informa igual que antes.
+  let r,txt,ultErr;
+  for(const espera of [0,800,2000]){
+    if(espera) await new Promise(res=>setTimeout(res,espera));
+    try{
+      r=await fetch(url,{method:'GET',headers:hdrs});
+      txt=await r.text();
+      ultErr=null; break;
+    }catch(e){ ultErr=e; }
+  }
+  if(ultErr) throw new Error(table+': '+((ultErr&&ultErr.message)||ultErr));
   if(r.status===402) throw new Error('[402] Supabase restringi\u00f3 el proyecto por consumo (cuota de egress agotada)');
-  if(!r.ok) throw new Error(table+': '+(await r.text()));
+  if(!r.ok) throw new Error(table+': '+txt);
   const m=(r.headers.get('content-range')||'').match(/\/(\d+)\s*$/);
-  const txt=await r.text(); _contarBytes(txt.length);
+  _contarBytes(txt.length);
   let rows=[]; try{ rows=JSON.parse(txt)||[]; }catch(e){ rows=[]; }
   return {rows:rows,total:m?parseInt(m[1],10):null};
 }
@@ -939,18 +951,15 @@ async function loadAll(){
       getAll('preguntas_evaluacion','?order=orden.asc'),
       // Padrón: solo activos + bajas producidas desde PADRON_CORTE_BAJAS. Las bajas
       // anteriores no se descargan (ahorro de datos y no suman en ningún cálculo).
-      getAll('padron',`?or=(fecha_egreso.is.null,fecha_egreso.gte.${PADRON_CORTE_BAJAS})&order=nombre.asc`),
-      // De las bajas anteriores al corte se trae solo legajo+estado (liviano) para que,
-      // si alguno figura en una lista vieja, se lo reconozca como NO vigente.
-      getAll('padron',`?select=legajo,estado&fecha_egreso=lt.${PADRON_CORTE_BAJAS}`).catch(()=>[])
+      getAll('padron',`?or=(fecha_egreso.is.null,fecha_egreso.gte.${PADRON_CORTE_BAJAS})&order=nombre.asc`)
     ];
     if(isAdmin()) queries.push(getAll('usuarios','?order=nombre.asc'));
     const res=await Promise.all(queries);
     caps=res[0]||[];asistentes=res[1]||[];uns=res[2]||[];sectores=res[3]||[];
     tipos=res[4]||[];materiales=res[5]||[];evaluaciones=res[6]||[];preguntas=res[7]||[];
     padron=res[8]||[];
-    _bajasPrevias=new Map((res[9]||[]).map(p=>[String(p.legajo),p.estado&&p.estado!=='Vigente'?p.estado:'Baja']));
-    if(isAdmin()) usuarios=res[10]||[];
+    if(isAdmin()) usuarios=res[9]||[];
+    await cargarBajasPrevias();
     departamentos=[...new Set(padron.map(p=>p.departamento).filter(Boolean))].sort();
     aplicarEstadosEnMemoria();
     // Marca de agua para que el refresco siguiente sea incremental
@@ -1049,6 +1058,23 @@ function getAUnica(capId){
 function exclSet(cap){ return new Set((Array.isArray(cap&&cap.excluidos)?cap.excluidos:[]).map(String)); }
 
 // Estado actual del empleado según el Padrón (fuente única de verdad, se recalcula en cada render)
+// Bajas anteriores al corte: NO se descarga la lista completa (son miles). Solo se
+// consulta legajo+estado de los legajos que figuran en alguna lista de asistentes
+// y no están en el padrón cargado, para mostrarlos como NO vigentes. Si falla, no
+// bloquea la carga (esos legajos quedan sin estado, como antes).
+async function cargarBajasPrevias(){
+  const enPadron=new Set(padron.map(p=>String(p.legajo)));
+  const faltan=[...new Set(asistentes.map(a=>String(a.legajo||'').trim()).filter(l=>l&&!enPadron.has(l)&&/^[\w.-]+$/.test(l)))];
+  const m=new Map();
+  try{
+    for(let i=0;i<faltan.length;i+=150){
+      const lote=faltan.slice(i,i+150);
+      const rows=await getAll('padron',`?select=legajo,estado&legajo=in.(${lote.join(',')})`);
+      (rows||[]).forEach(p=>m.set(String(p.legajo),p.estado||'Vigente'));
+    }
+  }catch(e){ console.warn('No se pudieron consultar bajas previas',e); }
+  _bajasPrevias=m;
+}
 function estadoDeLegajo(legajo){
   const emp=padron.find(p=>String(p.legajo)===String(legajo));
   if(emp) return emp.estado||'Vigente';

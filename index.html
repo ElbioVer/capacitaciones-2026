@@ -484,11 +484,28 @@ function canVerIndicadoresPlus(){return isAdmin()||isCapacitador()||isVisor();} 
 // ── Restricciones multi-UN/Depto (Supervisor y Visor) ──────────────
 // currentUser.restricciones: [{un:'Norte',sector:'Ventas'}, {un:'Sur',sector:null}, ...]
 // sector===null/'' significa acceso a TODOS los deptos de esa UN.
+// Aplica a Capacitador, Supervisor y Visor (el Admin nunca tiene restricción).
+// Compatibilidad: si el usuario no tiene `restricciones` pero sí un/sector (formato viejo
+// del capacitador), se toma ese par como restricción.
 function getMisPares(){
-  if(!currentUser||!(isSupervisor()||isVisor())) return null;
+  if(!currentUser||isAdmin()) return null;
   const r=currentUser.restricciones;
-  if(!Array.isArray(r)||!r.length) return null;
-  return r;
+  if(Array.isArray(r)&&r.length) return r;
+  if(currentUser.un) return [{un:currentUser.un,sector:currentUser.sector||null}];
+  return null;
+}
+// Filtros por defecto según la configuración del usuario: si tiene una sola UN asignada
+// queda fija; si además tiene un solo sector, también.
+function aplicarFiltrosPorDefecto(){
+  fltUN=''; fltSec='';
+  const p=getMisPares();
+  if(!p) return;
+  const unsP=[...new Set(p.map(x=>x.un).filter(Boolean))];
+  if(unsP.length===1){
+    fltUN=unsP[0];
+    const secs=[...new Set(p.filter(x=>x.un===fltUN).map(x=>x.sector))];
+    if(secs.length===1&&secs[0]) fltSec=secs[0];
+  }
 }
 function capMatchUnSec(c,un,sector){
   if(!un&&!sector) return true;
@@ -825,9 +842,7 @@ function showApp(){
   document.getElementById('tab-config').style.display=isAdmin()?'':'none';
   document.getElementById('tab-usuarios').style.display=isAdmin()?'':'none';
   document.getElementById('btn-nueva').style.display=canCapacitar()?'inline-block':'none';
-  const _pares0=getMisPares();
-  if(_pares0&&_pares0.length===1){ fltUN=_pares0[0].un||''; fltSec=_pares0[0].sector||''; }
-  else if(!_pares0&&!isAdmin()&&currentUser.un){ fltUN=currentUser.un; if(currentUser.sector) fltSec=currentUser.sector; }
+  aplicarFiltrosPorDefecto();
   (async()=>{ try{ await hidratarDesdeCache(); }catch(e){} loadAll(); })();
 }
 
@@ -1202,9 +1217,12 @@ function getFiltered(){
 
 
 function clearFilters(){
-  fltTipo=''; fltBim=''; fltUN=''; fltSec=''; _searchQuery=''; sortOrder='fecha';
-  const ids=['flt-tipo','flt-bim','flt-un','flt-sec'];
-  ids.forEach(id=>{const el=document.getElementById(id);if(el)el.value='';});
+  fltTipo=''; fltBim=''; _searchQuery=''; sortOrder='fecha';
+  // UN/Sector vuelven a los valores por defecto del usuario (no a "todas"): así borrar
+  // filtros nunca muestra capacitaciones fuera de lo asignado en su configuración.
+  aplicarFiltrosPorDefecto();
+  ['flt-tipo','flt-bim'].forEach(id=>{const el=document.getElementById(id);if(el)el.value='';});
+  try{ populateFilters(); }catch(e){}
   const srt=document.getElementById('flt-sort');
   if(srt) srt.value='redmine';
   const srch=document.getElementById('flt-search');
@@ -1231,7 +1249,9 @@ function applyFilters(){
     if(clr) clr.style.display=_searchQuery?'inline':'none';
   }
   // Mostrar botón limpiar si hay algún filtro activo
-  const hayFiltros=fltTipo||fltBim||fltUN||fltSec||_searchQuery;
+  // UN/Sector cuentan como filtro solo si difieren de los valores por defecto del usuario
+  const _uA=fltUN,_sA=fltSec; aplicarFiltrosPorDefecto(); const _uD=fltUN,_sD=fltSec; fltUN=_uA; fltSec=_sA;
+  const hayFiltros=fltTipo||fltBim||(fltUN!==_uD)||(fltSec!==_sD)||_searchQuery;
   const btn=document.getElementById('btn-clear-filters');
   if(btn) btn.style.display=hayFiltros?'inline-block':'none';
   renderContent();
@@ -3072,10 +3092,11 @@ function _infoUltimoBackup(){
 // ═══════════════════════════════════════════════════════════════════════════
 let _empQuery='', _empLegajo='';
 
-function _empVisible(un,sector){
+function _empVisible(un,sector,depto){
   const pares=getMisPares();
   if(!pares) return true;
-  return pares.some(p=>(!p.un||p.un===un)&&(!p.sector||p.sector===sector));
+  // El "sector" de la restricción es el departamento del padrón (mismo criterio que los filtros)
+  return pares.some(p=>(!p.un||p.un===un)&&(!p.sector||p.sector===sector||p.sector===depto));
 }
 function buscarEmpleados(q){
   q=String(q||'').toLowerCase().trim();
@@ -3086,7 +3107,7 @@ function buscarEmpleados(q){
     const lg=String(p.legajo||''); if(!lg) continue;
     const coincide=esNum?lg.startsWith(q):String(p.nombre||'').toLowerCase().includes(q);
     if(!coincide) continue;
-    if(!_empVisible(p.un,p.sector)) continue;
+    if(!_empVisible(p.un,p.sector,p.departamento||p.datos_extra?.Departamento)) continue;
     mapa.set(lg,{legajo:lg,nombre:p.nombre||'',un:p.un||'',sector:p.sector||'',
       departamento:p.departamento||p.datos_extra?.Departamento||'',
       estado:p.estado||'Vigente',fca:p.fecha_calculo_antiguedad||'',enPadron:true});
@@ -3096,7 +3117,7 @@ function buscarEmpleados(q){
     const lg=String(a.legajo||''); if(!lg||mapa.has(lg)) continue;
     const coincide=esNum?lg.startsWith(q):String(a.nombre||'').toLowerCase().includes(q);
     if(!coincide) continue;
-    if(!_empVisible(a.un,a.sector)) continue;
+    if(!_empVisible(a.un,a.sector,a.departamento)) continue;
     mapa.set(lg,{legajo:lg,nombre:a.nombre||'',un:a.un||'',sector:a.sector||'',
       departamento:a.departamento||'',estado:null,fca:'',enPadron:false});
   }
@@ -6656,8 +6677,10 @@ async function delSector(id,nombre){if(!isAdmin()||!confirm(`¿Eliminar "${nombr
 // ── Editor de pares UN/Depto (Supervisor / Visor) ──────────────────
 // Cada bloque: {un, deptos:[]}  → deptos vacío = todos los deptos de esa UN
 let _paresUsuarioTemp=[];
-function _parUNOpts(selectedUN){
-  return '<option value="">— Seleccionar UN —</option>'+uns.map(u=>`<option${selectedUN===u.nombre?' selected':''}>${esc(u.nombre)}</option>`).join('');
+function _parUNOpts(selectedUN,idx){
+  // No se ofrecen las UN ya elegidas en otro bloque (cada UN una sola vez)
+  const usadas=new Set(_paresUsuarioTemp.filter((b,j)=>j!==idx&&b.un).map(b=>b.un));
+  return '<option value="">— Seleccionar UN —</option>'+uns.filter(u=>!usadas.has(u.nombre)).map(u=>`<option${selectedUN===u.nombre?' selected':''}>${esc(u.nombre)}</option>`).join('');
 }
 // Departamentos reales del padrón para una UN (igual criterio que el form de capacitación)
 function _deptosDelPadronParaUN(un){
@@ -6679,14 +6702,14 @@ function renderParesUsuarioUI(){
   const cont=document.getElementById('pares-list');
   if(!cont) return;
   if(!_paresUsuarioTemp.length){
-    cont.innerHTML='<p style="font-size:11px;color:#aaa;margin:2px 0 8px">Sin restricción — verá todas las UN/Deptos</p>';
+    cont.innerHTML='<p style="font-size:11px;color:#aaa;margin:2px 0 8px">Sin restricción — verá todas las UN y sectores</p>';
     return;
   }
   cont.innerHTML=_paresUsuarioTemp.map((blk,i)=>`
     <div style="border:1px solid #e5e5e0;border-radius:8px;padding:8px;margin-bottom:8px;position:relative">
       <button type="button" onclick="quitarParUsuario(${i})" style="position:absolute;top:6px;right:6px;border:none;background:none;color:#E05555;font-size:15px;cursor:pointer;line-height:1" title="Quitar">✕</button>
-      <div class="form-group" style="margin-bottom:6px;max-width:calc(100% - 24px)"><label class="form-label">UN</label><select class="form-input" onchange="setParUNBlock(${i},this.value)">${_parUNOpts(blk.un)}</select></div>
-      <label class="form-label">Departamento(s) <span style="font-weight:400;color:#999">(ninguno tildado = todos)</span></label>
+      <div class="form-group" style="margin-bottom:6px;max-width:calc(100% - 24px)"><label class="form-label">UN</label><select class="form-input" onchange="setParUNBlock(${i},this.value)">${_parUNOpts(blk.un,i)}</select></div>
+      <label class="form-label">Sectores de esta UN <span style="font-weight:400;color:#999">(tildá algunos, o ninguno = toda la UN)</span></label>
       <div id="pares-deptos-${i}" style="border:1px solid #ddd;border-radius:8px;max-height:150px;overflow-y:auto;background:#fff;padding:4px 6px">
         ${_parDeptosCheckboxHtml(i,blk.un,blk.deptos)}
       </div>
@@ -6733,16 +6756,13 @@ function resumenRestricciones(restricciones){
 }
 function onChangeRolUsuario(){
   const rol=document.getElementById('u-rol').value;
-  const single=document.getElementById('rol-fields-single');
   const multi=document.getElementById('rol-fields-multi');
-  if(rol==='admin'){single.style.display='none';multi.style.display='none';}
-  else if(rol==='capacitador'){single.style.display='';multi.style.display='none';}
-  else{single.style.display='none';multi.style.display='';renderParesUsuarioUI();}
+  // Capacitador, Supervisor y Visor usan el mismo editor de UN + sectores
+  if(rol==='admin'){multi.style.display='none';}
+  else{multi.style.display='';renderParesUsuarioUI();}
 }
 
 function openNewUsuario(){
-  const unOpts='<option value="">Sin restricción</option>'+uns.map(u=>`<option>${u.nombre}</option>`).join('');
-  const secOpts='<option value="">Sin restricción</option>'+sectores.map(s=>`<option>${s.nombre}</option>`).join('');
   _paresUsuarioTemp=[];
   showModal(`<div class="modal-handle"></div>
     <div style="font-size:14px;font-weight:600;color:#111;margin-bottom:12px">Nuevo usuario</div>
@@ -6750,15 +6770,13 @@ function openNewUsuario(){
     <div class="form-group"><label class="form-label">Nombre *</label><input class="form-input" id="u-nombre" placeholder="Juan Pérez"></div>
     <div class="form-group"><label class="form-label">Email *</label><input class="form-input" id="u-email" type="email" placeholder="juan@empresa.com"></div>
     <div class="form-group"><label class="form-label">Contraseña *</label><input class="form-input" id="u-pass" type="text" placeholder="Contraseña inicial"></div>
-    <div class="form-row"><div class="form-group"><label class="form-label">UN</label><select class="form-input" id="u-un">${unOpts}</select></div><div class="form-group"><label class="form-label">Sector</label><select class="form-input" id="u-sec">${secOpts}</select></div></div>
     <div class="form-group"><label class="form-label">Teléfono Personal</label><input class="form-input" id="u-tel-personal" type="tel" placeholder="+54 9 11 XXXX-XXXX"></div>
     <div class="form-group"><label class="form-label">Teléfono Laboral</label><input class="form-input" id="u-tel-laboral" type="tel" placeholder="+54 11 XXXX-XXXX"></div>
     <div class="form-group"><label class="form-label">Rol</label><select class="form-input" id="u-rol" onchange="onChangeRolUsuario()"><option value="visor">Visor</option><option value="supervisor">Supervisor</option><option value="capacitador">Capacitador</option><option value="admin">Administrador</option></select></div>
-    <div id="rol-fields-single" style="display:none"><div class="form-row"><div class="form-group"><label class="form-label">UN</label><select class="form-input" id="u-un">${unOpts}</select></div><div class="form-group"><label class="form-label">Sector</label><select class="form-input" id="u-sec">${secOpts}</select></div></div></div>
     <div id="rol-fields-multi" style="display:none">
-      <label class="form-label">UN / Depto asignados <span style="font-weight:400;color:#999">(uno o varios)</span></label>
+      <label class="form-label">UN y sectores que puede ver <span style="font-weight:400;color:#999">(sin ninguna UN = ve todo)</span></label>
       <div id="pares-list"></div>
-      <button type="button" class="btn-sec" style="font-size:11px;padding:5px 10px" onclick="agregarParUsuario()">+ Agregar UN / Depto</button>
+      <button type="button" class="btn-sec" style="font-size:11px;padding:5px 10px;margin-bottom:10px" onclick="agregarParUsuario()">+ Agregar UN</button>
     </div>
     <div class="btn-row"><button class="btn-sec" onclick="closeModal()">Cancelar</button><button class="btn-prim" onclick="saveUsuario(null)">Crear</button></div>`);
   onChangeRolUsuario();
@@ -6772,29 +6790,35 @@ function editUsuario(id){
     const empPadron=padron.find(p=>p.email===u.email || (p.nombre && u.nombre && p.nombre.toUpperCase()===u.nombre.toUpperCase()));
     if(empPadron && empPadron.celular) telPersonalPadron=empPadron.celular;
   }
-  const unOpts='<option value="">Sin restricción</option>'+uns.map(x=>`<option${u.un===x.nombre?' selected':''}>${x.nombre}</option>`).join('');
-  const secOpts='<option value="">Sin restricción</option>'+sectores.map(x=>`<option${u.sector===x.nombre?' selected':''}>${x.nombre}</option>`).join('');
   _paresUsuarioTemp=_paresToBloques(u.restricciones);
+  if(!_paresUsuarioTemp.length&&u.un) _paresUsuarioTemp=[{un:u.un,deptos:u.sector?[u.sector]:[]}];
   const telPersonal=u.tel_personal||telPersonalPadron;
   const telLaboral=u.tel_laboral||'';
-  const btnWhatsApp=(u.email && u.password_hash && (telPersonal || telLaboral))?`<button type="button" class="btn-sec" style="font-size:11px;padding:5px 10px;display:flex;align-items:center;gap:5px;background:#25D366;color:#fff;border:none" onclick="enviarPorWhatsAppDirecto(${id})"><span style="font-size:14px">💬</span>WhatsApp</button>`:'';
+  // WhatsApp: un botón por número. Se abre directo con el clic (sin confirm, que hacía
+  // que el navegador bloqueara la ventana) y usa lo que está escrito en el formulario.
+  const _waBtn=(tipo,lbl,tel)=>`<button type="button" id="btn-wa-${tipo}" onclick="enviarPorWhatsAppDirecto(${id},'${tipo}')" ${tel?'':'disabled'} style="flex:1;font-size:12px;font-weight:600;padding:9px 10px;border-radius:8px;border:none;cursor:${tel?'pointer':'not-allowed'};background:${tel?'#25D366':'#cfe9d8'};color:#fff">💬 ${lbl}</button>`;
+  const btnWhatsApp=u.email?`<div style="display:flex;gap:8px;margin-bottom:10px">${_waBtn('personal','WhatsApp al personal',telPersonal)}${_waBtn('laboral','WhatsApp al laboral',telLaboral)}</div>`:'';
   showModal(`<div class="modal-handle"></div>
     <div style="font-size:14px;font-weight:600;color:#111;margin-bottom:12px">Editar usuario</div>
     <div class="form-group"><label class="form-label">Legajo (buscar en padrón)</label><div style="position:relative"><input class="form-input" id="u-legajo" value="${esc(u.legajo||'')}" placeholder="Ej: 12345 o nombre..." oninput="mostrarOpcionesLegajo()" onblur="setTimeout(()=>{const d=document.getElementById('u-legajo-dropdown');if(d)d.style.display='none'},200)"></div></div>
     <div class="form-group"><label class="form-label">Nombre *</label><input class="form-input" id="u-nombre" value="${esc(u.nombre)}"></div>
     <div class="form-group"><label class="form-label">Email *</label><input class="form-input" id="u-email" type="email" value="${esc(u.email)}" readonly style="background:#f4f4f2;cursor:not-allowed"></div>
-    <div class="form-row"><div class="form-group"><label class="form-label">UN</label><select class="form-input" id="u-un">${unOpts}</select></div><div class="form-group"><label class="form-label">Sector</label><select class="form-input" id="u-sec">${secOpts}</select></div></div>
     <div class="form-row"><div class="form-group"><label class="form-label">Teléfono Personal ${telPersonalPadron?'<span style="color:#777;font-weight:400">(del padrón)</span>':''}</label><input class="form-input" id="u-tel-personal" type="tel" value="${esc(telPersonal)}" ${telPersonalPadron&&!u.tel_personal?'readonly style="background:#f4f4f2"':''}></div><div class="form-group"><label class="form-label">Teléfono Laboral</label><input class="form-input" id="u-tel-laboral" type="tel" value="${esc(telLaboral)}"></div></div>
     <div class="form-group"><label class="form-label">Nueva contraseña (vacío = no cambia)</label><input class="form-input" id="u-pass" type="text" placeholder="Nueva contraseña"></div>
     <div class="form-group"><label class="form-label">Rol</label><select class="form-input" id="u-rol" onchange="onChangeRolUsuario()"><option value="visor"${u.rol==='visor'?' selected':''}>Visor</option><option value="supervisor"${u.rol==='supervisor'?' selected':''}>Supervisor</option><option value="capacitador"${u.rol==='capacitador'?' selected':''}>Capacitador</option><option value="admin"${u.rol==='admin'?' selected':''}>Administrador</option></select></div>
-    <div id="rol-fields-single" style="display:none"><div class="form-row"><div class="form-group"><label class="form-label">UN</label><select class="form-input" id="u-un">${unOpts}</select></div><div class="form-group"><label class="form-label">Sector</label><select class="form-input" id="u-sec">${secOpts}</select></div></div></div>
     <div id="rol-fields-multi" style="display:none">
-      <label class="form-label">UN / Depto asignados <span style="font-weight:400;color:#999">(uno o varios)</span></label>
+      <label class="form-label">UN y sectores que puede ver <span style="font-weight:400;color:#999">(sin ninguna UN = ve todo)</span></label>
       <div id="pares-list"></div>
-      <button type="button" class="btn-sec" style="font-size:11px;padding:5px 10px" onclick="agregarParUsuario()">+ Agregar UN / Depto</button>
+      <button type="button" class="btn-sec" style="font-size:11px;padding:5px 10px;margin-bottom:10px" onclick="agregarParUsuario()">+ Agregar UN</button>
     </div>
     <div style="background:#E1F5EE;border-radius:8px;padding:10px;margin-bottom:12px;font-size:11px;color:#085041"><strong>Usuario:</strong> ${esc(u.email)}<br><strong>Contraseña:</strong> ${esc(u.password_hash||'—')}</div>
-    <div class="btn-row">${btnWhatsApp}<button class="btn-sec" onclick="closeModal()">Cancelar</button><button class="btn-prim" onclick="saveUsuario(${id})">Guardar</button></div>`);
+    ${btnWhatsApp}
+    <div class="btn-row"><button class="btn-sec" onclick="closeModal()">Cancelar</button><button class="btn-prim" onclick="saveUsuario(${id})">Guardar</button></div>`);
+  // Habilitar/deshabilitar los botones de WhatsApp según lo que se escriba en los teléfonos
+  [['u-tel-personal','personal'],['u-tel-laboral','laboral']].forEach(([inp,tipo])=>{
+    const el=document.getElementById(inp),b=document.getElementById('btn-wa-'+tipo);
+    if(el&&b) el.addEventListener('input',()=>{const ok=!!el.value.trim();b.disabled=!ok;b.style.background=ok?'#25D366':'#cfe9d8';b.style.cursor=ok?'pointer':'not-allowed';});
+  });
   onChangeRolUsuario();
 }
 
@@ -6867,9 +6891,10 @@ function mostrarOpcionesLegajo(){
 function seleccionarLegajoOpcion(legajo,nombre,un,sector,celular){
   document.getElementById('u-legajo').value=legajo;
   document.getElementById('u-nombre').value=nombre;
-  document.getElementById('u-un').value=un;
-  document.getElementById('u-sec').value=sector;
-  document.getElementById('u-tel-personal').value=celular;
+  const _tp=document.getElementById('u-tel-personal'); if(_tp) _tp.value=celular;
+  // Si todavía no tiene UN asignada, se propone la UN del padrón (se puede quitar)
+  const _rol=document.getElementById('u-rol');
+  if(un&&!_paresUsuarioTemp.length&&_rol&&_rol.value!=='admin'){_paresUsuarioTemp=[{un,deptos:[]}];renderParesUsuarioUI();}
 
   const dropdown=document.getElementById('u-legajo-dropdown');
   if(dropdown) dropdown.style.display='none';
@@ -6885,10 +6910,12 @@ async function saveUsuario(id){
   const tel_personal=document.getElementById('u-tel-personal').value.trim()||null;
   const tel_laboral=document.getElementById('u-tel-laboral').value.trim()||null;
   const rol=document.getElementById('u-rol').value;
-  const esMulti=(rol==='supervisor'||rol==='visor');
-  const un=(rol==='admin'||esMulti)?null:(document.getElementById('u-un').value||null);
-  const sector=(rol==='admin'||esMulti)?null:(document.getElementById('u-sec').value||null);
+  const esMulti=(rol!=='admin');
   const restricciones=esMulti?_paresUsuarioTemp.filter(b=>b.un).flatMap(b=>b.deptos.length?b.deptos.map(d=>({un:b.un,sector:d})):[{un:b.un,sector:null}]):[];
+  // un/sector se mantienen por compatibilidad: solo se completan si hay UNA sola UN (y un solo sector)
+  const _unsR=[...new Set(restricciones.map(r=>r.un))];
+  const un=_unsR.length===1?_unsR[0]:null;
+  const sector=(_unsR.length===1&&restricciones.length===1&&restricciones[0].sector)?restricciones[0].sector:null;
   if(!nombre||!email){alert('Nombre y email son obligatorios');return;}
   const isNew=!id;if(isNew&&!pass){alert('La contraseña es obligatoria');return;}
   const obj={nombre,email,rol,un,sector,restricciones,tel_personal,tel_laboral,legajo};if(pass)obj.password_hash=pass;
@@ -7038,48 +7065,34 @@ async function importarTelefonosLaborales(event){
   event.target.value='';
 }
 
-function enviarPorWhatsAppDirecto(usuarioId){
+function enviarPorWhatsAppDirecto(usuarioId,tipo){
   const u=usuarios.find(x=>x.id===usuarioId);
   if(!u)return;
-
-  // Obtener teléfono personal desde padrón si existe
-  let telPersonal=u.tel_personal||'';
-  if(!telPersonal && padron && padron.length){
-    const empPadron=padron.find(p=>p.email===u.email || (p.nombre && u.nombre && p.nombre.toUpperCase()===u.nombre.toUpperCase()));
-    if(empPadron && empPadron.celular) telPersonal=empPadron.celular;
+  // Número: primero lo que está escrito en el formulario abierto; si no, lo guardado
+  const inp=document.getElementById(tipo==='laboral'?'u-tel-laboral':'u-tel-personal');
+  let tel=(inp&&inp.value.trim())||'';
+  if(!tel){
+    if(tipo==='laboral') tel=u.tel_laboral||'';
+    else{
+      tel=u.tel_personal||'';
+      if(!tel&&padron&&padron.length){
+        const emp=padron.find(p=>(u.legajo&&String(p.legajo)===String(u.legajo))||p.email===u.email||(p.nombre&&u.nombre&&p.nombre.toUpperCase()===u.nombre.toUpperCase()));
+        if(emp&&emp.celular) tel=emp.celular;
+      }
+    }
   }
-
-  const telLaboral=u.tel_laboral||'';
-
-  // Si tiene ambos números, preguntar cuál usar
-  let telFinal='';
-  if(telPersonal && telLaboral){
-    const resp=confirm(`¿A cuál número enviar?\n\n📱 Personal: ${telPersonal}\n💼 Laboral: ${telLaboral}\n\nOK = Personal\nCancelar = Laboral`);
-    telFinal=resp?telPersonal:telLaboral;
-  } else if(telPersonal){
-    telFinal=telPersonal;
-  } else if(telLaboral){
-    telFinal=telLaboral;
-  }
-
-  if(!telFinal){
-    toast('No hay número de teléfono registrado');
-    return;
-  }
-
-  // Normalizar el número (remover caracteres especiales)
-  const telNorm=telFinal.replace(/\D/g,'');
-
-  // Construir el mensaje
-  const mensaje=`Hola ${u.nombre}, tus credenciales son:\nUsuario: ${u.email}\nContraseña: ${u.password_hash}`;
-  const mensajeEnc=encodeURIComponent(mensaje);
-
-  // Abrir WhatsApp con el número y mensaje
-  const urlWhatsApp=`https://wa.me/${telNorm}?text=${mensajeEnc}`;
-  window.open(urlWhatsApp,'_blank');
-  toast('✓ Abierto WhatsApp');
+  if(!tel){toast('No hay teléfono '+(tipo==='laboral'?'laboral':'personal')+' cargado');return;}
+  // Formato internacional para WhatsApp (+549 + área + número). wa.me necesita solo dígitos.
+  const norm=normalizarCelular(tel);
+  const telNorm=String(norm||'').replace(/\D/g,'');
+  if(!telNorm||telNorm.length<11){toast('El teléfono "'+tel+'" no parece válido. Cargalo con código de área (ej: 11 2024 3621)');return;}
+  const mensaje=u.password_hash
+    ?`Hola ${u.nombre}, tus credenciales de acceso al Plan de Capacitación son:\nUsuario: ${u.email}\nContraseña: ${u.password_hash}\n\nIngresá en: ${location.origin+location.pathname}`
+    :`Hola ${u.nombre}, tu usuario del Plan de Capacitación es: ${u.email}\nIngresá en: ${location.origin+location.pathname}`;
+  const w=window.open(`https://wa.me/${telNorm}?text=${encodeURIComponent(mensaje)}`,'_blank');
+  if(!w){toast('El navegador bloqueó la ventana: permití ventanas emergentes para este sitio');return;}
+  toast('✓ WhatsApp abierto ('+(tipo==='laboral'?'laboral':'personal')+')');
 }
-
 
 function renderCharts(){
   const isDark=window.matchMedia('(prefers-color-scheme:dark)').matches;

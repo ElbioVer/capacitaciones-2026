@@ -419,19 +419,14 @@ const H={'Content-Type':'application/json','apikey':SUPA_KEY,'Authorization':'Be
 const BIMESTRES=['1° Bimestre (Ene-Feb)','2° Bimestre (Mar-Abr)','3° Bimestre (May-Jun)','4° Bimestre (Jul-Ago)','5° Bimestre (Sep-Oct)','6° Bimestre (Nov-Dic)'];
 
 let caps=[],asistentes=[],uns=[],sectores=[],departamentos=[],usuarios=[],tipos=[],materiales=[],evaluaciones=[],preguntas=[],padron=[];
+// Corte del padrón: las bajas con fecha de egreso ANTERIOR a esta fecha no se importan
+// ni se descargan. Para el plan 2027 alcanza con cambiar este valor a '2027-01-01'.
+const PADRON_CORTE_BAJAS='2026-01-01';
+// Columnas de la base de personal que, además de las del sistema, se guardan en datos_extra.
+const PADRON_EXTRAS_PERMITIDOS=[];
+// legajo -> estado, solo de las bajas anteriores al corte (para reconocerlas como no vigentes)
+let _bajasPrevias=new Map();
 let currentTab='lista',fltBim='',fltUN='',fltSec='',fltTipo='',sortOrder='fecha';
-// Registro de importaciones del padrón (tabla padron_cargas).
-// null = todavía no consultado · false = tabla inexistente · objeto = {completo, ingresos}
-let padronCargas=null;
-// UN / sectores / departamentos marcados "(o)" en el Excel de RR.HH. son estructuras
-// viejas que ya no corresponden. No se muestran, no se crean al importar y se
-// pueden borrar de la base desde Configuración.
-function esObsoleto(n){ return /\(\s*o\s*\)\s*$/i.test(String(n||'').trim()); }
-function quitarObsoletosEnMemoria(){
-  uns=uns.filter(u=>!esObsoleto(u.nombre));
-  sectores=sectores.filter(x=>!esObsoleto(x.nombre)&&!esObsoleto(x.un));
-  departamentos=departamentos.filter(d=>!esObsoleto(d));
-}
 // Estado del panel "Limpiar plan de capacitación" (persisten entre rerenders/auto-refresh)
 let _limpFltTipo='', _limpFltUN='';
 let _limpSel=new Set(); // ids de capacitaciones tildadas para borrar
@@ -913,7 +908,6 @@ async function hidratarDesdeCache(){
     departamentos=s.departamentos||[]; tipos=s.tipos||[]; materiales=s.materiales||[];
     evaluaciones=s.evaluaciones||[]; preguntas=s.preguntas||[]; padron=s.padron||[];
     if(isAdmin()) usuarios=s.usuarios||[];
-    quitarObsoletosEnMemoria();
     aplicarEstadosEnMemoria(); updateSub(); populateFilters(); renderContent(); pintarEstadoCopia();
     _dataOk=false; _fullOk=false;  // datos de cache: sin verificar, borrado bloqueado
     const sub=document.getElementById('hdr-sub'); if(sub) sub.textContent='Mostrando \u00faltima copia \u2014 actualizando...';
@@ -943,16 +937,21 @@ async function loadAll(){
       getAll('materiales','?order=created_at.asc'),
       getAll('evaluaciones','?order=created_at.asc'),
       getAll('preguntas_evaluacion','?order=orden.asc'),
-      getAll('padron','?order=nombre.asc')
+      // Padrón: solo activos + bajas producidas desde PADRON_CORTE_BAJAS. Las bajas
+      // anteriores no se descargan (ahorro de datos y no suman en ningún cálculo).
+      getAll('padron',`?or=(fecha_egreso.is.null,fecha_egreso.gte.${PADRON_CORTE_BAJAS})&order=nombre.asc`),
+      // De las bajas anteriores al corte se trae solo legajo+estado (liviano) para que,
+      // si alguno figura en una lista vieja, se lo reconozca como NO vigente.
+      getAll('padron',`?select=legajo,estado&fecha_egreso=lt.${PADRON_CORTE_BAJAS}`).catch(()=>[])
     ];
     if(isAdmin()) queries.push(getAll('usuarios','?order=nombre.asc'));
     const res=await Promise.all(queries);
     caps=res[0]||[];asistentes=res[1]||[];uns=res[2]||[];sectores=res[3]||[];
     tipos=res[4]||[];materiales=res[5]||[];evaluaciones=res[6]||[];preguntas=res[7]||[];
     padron=res[8]||[];
-    if(isAdmin()) usuarios=res[9]||[];
+    _bajasPrevias=new Map((res[9]||[]).map(p=>[String(p.legajo),p.estado&&p.estado!=='Vigente'?p.estado:'Baja']));
+    if(isAdmin()) usuarios=res[10]||[];
     departamentos=[...new Set(padron.map(p=>p.departamento).filter(Boolean))].sort();
-    quitarObsoletosEnMemoria();
     aplicarEstadosEnMemoria();
     // Marca de agua para que el refresco siguiente sea incremental
     _wm.asistentes=_maxUpd(asistentes); _wm.capacitaciones=_maxUpd(caps);
@@ -961,7 +960,6 @@ async function loadAll(){
     guardarCache();   // la cache SOLO se escribe con datos verificados completos
     setSyncStatus('ok');updateSub();populateFilters();renderContent();
     try{ chequearRecordatorioBackup(); }catch(_){}
-    cargarPadronCargas();   // sin await: es un dato accesorio
   }catch(e){
     // Ninguna asignacion ocurrio: los arrays quedan como estaban (cache o vacio).
     // No se guarda cache y quedan bloqueados los borrados.
@@ -1053,7 +1051,10 @@ function exclSet(cap){ return new Set((Array.isArray(cap&&cap.excluidos)?cap.exc
 // Estado actual del empleado según el Padrón (fuente única de verdad, se recalcula en cada render)
 function estadoDeLegajo(legajo){
   const emp=padron.find(p=>String(p.legajo)===String(legajo));
-  return emp?(emp.estado||'Vigente'):null;
+  if(emp) return emp.estado||'Vigente';
+  // Baja anterior al corte (no se descarga el registro completo)
+  const bp=_bajasPrevias.get(String(legajo));
+  return bp||null;
 }
 function estadoBadgeHtml(estado){
   if(!estado||estado==='Vigente') return '<span class="badge realizada" style="font-size:9px">Vigente</span>';
@@ -1265,7 +1266,7 @@ function populateFilters(){
     const deptosFiltro=[...new Set(
       padron.filter(p=>!fltUN||p.un===fltUN)
         .map(p=>p.departamento||p.datos_extra?.Departamento)
-        .filter(d=>d&&!esObsoleto(d))
+        .filter(Boolean)
     )].sort();
     secEl.innerHTML='<option value="">Todos</option>'+deptosFiltro.map(d=>`<option value="${esc(d)}"${fltSec===d?' selected':''}>${esc(d)}</option>`).join('');
   }
@@ -2156,7 +2157,6 @@ function renderPadron(filtro){
       `:''}
     </div>
   </div>
-  ${renderPadronActualizacion()}
   ${total===0?`<div style="text-align:center;padding:32px;color:#aaa;font-size:13px">No hay empleados cargados. Importá un Excel para comenzar.</div>`:`
   <div style="overflow:auto;border-radius:8px;border:1px solid #e0e0e0;max-height:calc(100vh - 310px)">
     <table style="width:100%;border-collapse:collapse;min-width:1200px">
@@ -2211,23 +2211,55 @@ function renderPadron(filtro){
 
 async function exportPlantillaPadron(){
   const wb=XLSX.utils.book_new();
+  // Mismos encabezados y en el mismo orden que la base de personal "TODOS_WAN".
+  // Se puede importar directamente ese Excel completo: el sistema toma solo estas
+  // columnas e ignora el resto (domicilio, CBU, banco, obra social, etc.).
   const ws=XLSX.utils.json_to_sheet([{
     'Legajo':'12345',
-    'Nombre':'García Juan',
-    'C.U.I.L':'20-12345678-9',
+    'Nombre':'GARCIA. JUAN',
+    'C.U.I.L':'20-25678901-9',
     'Fecha de Ingreso':'01/03/2020',
     'Fecha de egreso':'',
-    'Sector':'Operaciones',
-    'Departamento':'Distribución',
+    'Sector':'Medidores Aysa Norte',
+    'Departamento':'Medidores (Aysa)',
     'Estado Empleado':'Vigente',
-    'Unidad de Negocio':'Servicios Electricos',
+    'Unidad de Negocio':'Operaciones Comerciales',
     'Teléfono':'1132994971',
     'Fecha cálculo antigüedad':'01/03/2020',
-    'Establecimiento':'Casa Central',
+    'Establecimiento':'Planta Florida',
     'Documento':'25678901',
     'Correo electronico':'juan.garcia@gmail.com'
+  },{
+    'Legajo':'12346',
+    'Nombre':'PEREZ. ANA',
+    'C.U.I.L':'27-30111222-3',
+    'Fecha de Ingreso':'10/02/2025',
+    'Fecha de egreso':'31/07/2026',
+    'Sector':'Prog. Mvo. Edesur Capital',
+    'Departamento':'Programacion',
+    'Estado Empleado':'Renuncia',
+    'Unidad de Negocio':'Distribucion y Logistica',
+    'Teléfono':'',
+    'Fecha cálculo antigüedad':'10/02/2025',
+    'Establecimiento':'Planta Florida',
+    'Documento':'30111222',
+    'Correo electronico':''
   }]);
+  ws['!cols']=[8,32,15,12,12,30,30,16,24,14,14,22,11,30].map(w=>({wch:w}));
   XLSX.utils.book_append_sheet(wb,ws,'Padrón');
+  const _corte=fmtF(PADRON_CORTE_BAJAS);
+  const wsI=XLSX.utils.aoa_to_sheet([
+    ['INSTRUCCIONES — Actualización del padrón'],
+    [''],
+    ['1. Podés importar directamente el Excel completo de personal (TODOS_WAN .xls/.xlsx) sin editarlo.'],
+    ['2. Solo se toman las columnas de la hoja "Padrón"; el resto del archivo se ignora y no se sube.'],
+    ['3. Se importan todos los "Vigente" y las bajas con Fecha de egreso desde el '+_corte+'.'],
+    ['4. Las bajas con egreso anterior al '+_corte+' (o sin fecha de egreso) se omiten: no se suben ni suman en los cálculos.'],
+    ['5. Obligatorias: Legajo y Nombre. Fechas en formato DD/MM/AAAA.'],
+    ['6. Si una columna no está en el archivo, ese dato no se modifica en el padrón.'],
+  ]);
+  wsI['!cols']=[{wch:110}];
+  XLSX.utils.book_append_sheet(wb,wsI,'Instrucciones');
   XLSX.writeFile(wb,'plantilla_padron.xlsx');
   toast('Plantilla descargada');
 }
@@ -2308,10 +2340,9 @@ async function exportarEstructura(){
 
 async function syncUNsSectoresDesde(registros){
   // Extraer UN únicas del padrón
-  // Las estructuras marcadas "(o)" no se vuelven a crear
-  const unNombres=[...new Set(registros.map(r=>r.un).filter(n=>n&&!esObsoleto(n)))];
+  const unNombres=[...new Set(registros.map(r=>r.un).filter(Boolean))];
   const secPares=[...new Map(
-    registros.filter(r=>r.sector&&r.un&&!esObsoleto(r.sector)&&!esObsoleto(r.un)).map(r=>`${r.un}|||${r.sector}`)
+    registros.filter(r=>r.sector&&r.un).map(r=>`${r.un}|||${r.sector}`)
     .filter((v,i,a)=>a.indexOf(v)===i)
     .map(v=>v.split('|||'))
     .map(([u,s])=>[`${u}|||${s}`,{un:u,nombre:s}])
@@ -2474,70 +2505,6 @@ async function recordarEnMasaPendientes(capId){
   },300*enviados+500);
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// ÚLTIMA ACTUALIZACIÓN DEL PADRÓN
-// Distingue la importación del padrón COMPLETO (Excel de RR.HH.) de la subida
-// diaria de ingresos nuevos (CSV "CARGA EN TU RECIBO"). Se consultan solo 2 filas
-// (la última de cada tipo) para no gastar egress. Si la tabla padron_cargas no
-// existe, el dato simplemente no se muestra: nada se rompe.
-// ═══════════════════════════════════════════════════════════════════════════
-async function cargarPadronCargas(){
-  if(!isAdmin()&&!isCapacitador()) return;
-  try{
-    const sel='select=fecha,tipo,registros,usuario&order=fecha.desc&limit=1';
-    const [comp,ing]=await Promise.all([
-      api('GET','padron_cargas','',`?tipo=eq.completo&${sel}`),
-      api('GET','padron_cargas','',`?tipo=eq.ingresos&${sel}`)
-    ]);
-    padronCargas={completo:(comp&&comp[0])||null,ingresos:(ing&&ing[0])||null};
-  }catch(e){
-    padronCargas=false;
-    console.warn('padron_cargas no disponible (¿falta crear la tabla?):',e&&e.message);
-  }
-  if(currentTab==='padron') renderContent();
-}
-async function registrarCargaPadron(tipo,registros,archivo){
-  try{
-    await api('POST','padron_cargas',{tipo,registros,
-      usuario:(currentUser&&(currentUser.nombre||currentUser.email))||null,
-      archivo:archivo||null},'',{'Prefer':'return=minimal'});
-  }catch(e){console.warn('No se pudo registrar la carga del padrón:',e&&e.message);}
-}
-function _haceTxt(iso){
-  const d=new Date(iso); if(isNaN(d)) return '';
-  const hoy=new Date(); hoy.setHours(0,0,0,0);
-  const dia=new Date(d); dia.setHours(0,0,0,0);
-  const n=Math.round((hoy-dia)/86400000);
-  return n<=0?'hoy':n===1?'ayer':`hace ${n} días`;
-}
-function _fechaCorta(iso){
-  const d=new Date(iso); if(isNaN(d)) return '';
-  return d.toLocaleDateString('es-AR',{day:'2-digit',month:'2-digit',year:'numeric'})+' '+
-         d.toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit',hour12:false});
-}
-function renderPadronActualizacion(){
-  if(padronCargas===null) return '';
-  const wrap=(html)=>`<div style="font-size:10px;color:#999;margin:-4px 0 8px 2px;line-height:1.5">${html}</div>`;
-  if(padronCargas===false){
-    return isAdmin()?wrap('Fecha de actualización del padrón no disponible: falta la tabla <em>padron_cargas</em> (ver 🔍 Diagnóstico).'):'';
-  }
-  const c=padronCargas.completo, i=padronCargas.ingresos;
-  let partes=[];
-  if(c){
-    const dias=Math.round((Date.now()-new Date(c.fecha))/86400000);
-    const viejo=dias>35;
-    const col=viejo?'#B7791F':'#777';
-    const tip=`Última importación del padrón completo${c.usuario?' por '+c.usuario:''}${c.registros?' ('+c.registros+' registros)':''}`;
-    partes.push(`<span title="${esc(tip)}">Padrón completo actualizado el <span style="color:${col};font-weight:600">${_fechaCorta(c.fecha)}</span> (${_haceTxt(c.fecha)})${viejo?' ⚠':''}</span>`);
-  } else {
-    partes.push('Padrón completo: sin registro todavía (se anota en la próxima importación completa)');
-  }
-  if(i){
-    partes.push(`<span title="${esc('Última subida del CSV de ingresos nuevos'+(i.usuario?' por '+i.usuario:''))}">últimos ingresos ${_haceTxt(i.fecha)}, ${_fechaCorta(i.fecha).split(' ')[1]}${i.registros?` (+${i.registros})`:''}</span>`);
-  }
-  return wrap(partes.join(' &nbsp;|&nbsp; '));
-}
-
 async function diagnosticarPadron(){
   if(!isAdmin()){toast('Sin permisos');return;}
   toast('Consultando estructura de la base de datos...',5000);
@@ -2581,14 +2548,6 @@ async function diagnosticarPadron(){
       reporte+='\n\n(Si acá NO aparece "Fecha cálculo antigüedad", "Teléfono" o "Correo", ese archivo no traía esos datos.)';
     } else {
       reporte+='\n─────────────────────\n\n📄 Todavía no importaste ningún archivo en esta sesión. Importá el padrón y volvé a tocar Diagnóstico para ver qué columnas trae.';
-    }
-    if(padronCargas===false){
-      reporte+='\n\n─────────────────────\n\n🕒 FALTA LA TABLA "padron_cargas" (fecha de última actualización del padrón).\nEJECUTÁ ESTE SQL EN SUPABASE:\n\n'
-        +'CREATE TABLE IF NOT EXISTS padron_cargas (\n  id BIGSERIAL PRIMARY KEY,\n  fecha TIMESTAMPTZ NOT NULL DEFAULT now(),\n  tipo TEXT NOT NULL CHECK (tipo IN (\'completo\',\'ingresos\',\'parcial\')),\n  registros INT,\n  usuario TEXT,\n  archivo TEXT\n);\n'
-        +'CREATE INDEX IF NOT EXISTS padron_cargas_tipo_fecha ON padron_cargas (tipo, fecha DESC);\n'
-        +'ALTER TABLE padron_cargas ENABLE ROW LEVEL SECURITY;\n'
-        +'CREATE POLICY padron_cargas_leer ON padron_cargas FOR SELECT TO anon USING (true);\n'
-        +'CREATE POLICY padron_cargas_anotar ON padron_cargas FOR INSERT TO anon WITH CHECK (true);';
     }
     alert(reporte);
   }catch(e){
@@ -2699,6 +2658,10 @@ async function importarPadron(event){
       const _tieneEgreso=_hdrSlugs.some(h=>['fechadeegreso','fechaegreso','fechadebaja'].includes(h));
       const _tieneEstab=_hdrSlugs.includes('establecimiento');
       const _tieneEstado=_hdrSlugs.some(h=>['estado','estadoempleado'].includes(h));
+      // Columnas extra que sí se guardan en datos_extra (vacío = ninguna). Agregar aquí si
+      // en el futuro se necesita alguna (ej: 'Puesto').
+      const _extrasSlugs=PADRON_EXTRAS_PERMITIDOS.map(c=>_slug(c));
+      let _omitidosBaja=0;
       const nuevos=rows.map(r=>{
         // LEGAJO: soporta columna "legajo" del padrón o "numero_legajo(*)" del CSV de candidatos
         const legajo=get(r,'legajo','Legajo','LEGAJO','numero_legajo(*)','numero_legajo');
@@ -2711,13 +2674,15 @@ async function importarPadron(event){
         else nombre=nombreRaw||apellidoRaw||'';
         if(!legajo||!nombre) return null;
         
+        // datos_extra: SOLO columnas de la lista blanca. La base completa (TODOS_WAN) trae
+        // ~45 columnas (domicilio, CBU, banco, obra social, etc.) que el sistema no usa:
+        // no se suben para no consumir datos ni guardar información sensible innecesaria.
         const datos_extra={};
-        const _baseSlugs=CAMPOS_BASE.map(c=>_slug(c));
         const _vistos={};
         Object.keys(r).forEach(k=>{
           if(k.startsWith('§')) return;           // clave interna slug, ignorar
           const ks=_slug(k);
-          if(_baseSlugs.includes(ks)) return;      // es un campo del sistema, no va a extras
+          if(!_extrasSlugs.includes(ks)) return;   // no está en la lista blanca
           if(_vistos[ks]) return;                  // evitar duplicados (clave original + normalizada)
           if(r[k]!==''&&r[k]!==null){datos_extra[k]=r[k];_vistos[ks]=1;}
         });
@@ -2745,11 +2710,11 @@ async function importarPadron(event){
         // sector en el padrón (ignorando los que tienen "Por asignar")
         if(sectorCSV){
           if(!unVal){
-            const m=padron.find(p=>p.sector===sectorCSV&&p.un&&p.un!=='Por asignar'&&!esObsoleto(p.un));
+            const m=padron.find(p=>p.sector===sectorCSV&&p.un&&p.un!=='Por asignar');
             if(m) unVal=m.un;
           }
           if(!deptoVal){
-            const m=padron.find(p=>p.sector===sectorCSV&&p.departamento&&p.departamento!=='Por asignar'&&!esObsoleto(p.departamento));
+            const m=padron.find(p=>p.sector===sectorCSV&&p.departamento&&p.departamento!=='Por asignar');
             if(m) deptoVal=m.departamento;
           }
         }
@@ -2775,8 +2740,18 @@ async function importarPadron(event){
         if(_tieneEstab) _reg.establecimiento=get(r,'Establecimiento','establecimiento')||null;
         if(_tieneEstado) _reg.estado=get(r,'Estado Empleado','estado','Estado','ESTADO')||'Vigente';
         else _reg.estado='Vigente'; // Candidatos nuevos: estado Vigente por defecto
+        // Bajas anteriores al corte: se omiten (no se suben ni suman). Una baja sin fecha
+        // de egreso tampoco se puede ubicar en el período, así que también se omite.
+        if(_reg.estado!=='Vigente'){
+          const fe=_tieneEgreso?_reg.fecha_egreso:parseFecha(getF(r,'Fecha de egreso','fecha_egreso','Fecha de Baja'));
+          if(!fe||fe<PADRON_CORTE_BAJAS){_omitidosBaja++;return null;}
+        }
         return _reg;
       }).filter(Boolean);
+      if(!nuevos.length&&_omitidosBaja){
+        alert('El archivo solo tenía bajas anteriores al '+fmtF(PADRON_CORTE_BAJAS)+' ('+_omitidosBaja+'). No se importó nada.');
+        return;
+      }
       if(!nuevos.length){
         // Diagnóstico: mostrar las columnas que tiene el Excel para ayudar a identificar el problema
         const colsDetectadas=rawRows.length>0?Object.keys(rawRows[0]).join(', '):'(sin filas)';
@@ -2797,13 +2772,6 @@ async function importarPadron(event){
         });
         if(_celDup>0) console.warn(_celDup+' celulares duplicados en el archivo se dejaron vacíos');
       }
-      // Clasificación para el registro de actualizaciones:
-      //  · ingresos → CSV "CARGA EN TU RECIBO" (columnas con (*))
-      //  · completo → Excel de padrón que cubre al menos el 80% de los vigentes actuales
-      //  · parcial  → cualquier otro archivo (ej: solo teléfonos de un sector)
-      const _esRecibo=_hdrSlugs.some(h=>['numerolegajo(*)','nombre(*)','apellido(*)','dni(*)','cuil(*)','email(*)'].includes(h));
-      const _vigPrev=padron.filter(p=>!p.estado||p.estado==='Vigente').length;
-      const _cubreTodo=nuevos.length>=Math.round(_vigPrev*0.8);
       setSyncStatus('syncing');
       const CHUNK=500;
       let importados=0;
@@ -2818,10 +2786,6 @@ async function importarPadron(event){
         }catch(e){errores+=lote.length;ultimoError=(e&&e.message)||String(e);console.warn('Error en lote',i,e);}
       }
       await syncUNsSectoresDesde(nuevos);
-      if(importados>0){
-        const _tipoCarga=_esRecibo?'ingresos':(errores===0&&_cubreTodo?'completo':'parcial');
-        await registrarCargaPadron(_tipoCarga,importados,file.name);
-      }
       await loadAll();
       if(errores>0){
         // Mostrar el error real de Supabase para poder diagnosticar
@@ -2856,7 +2820,8 @@ async function importarPadron(event){
           // Solo mostramos alert si faltan columnas importantes, para no molestar en cada import
           setTimeout(()=>alert(msg),300);
         }
-        toast(`${importados} registros importados al padrón ✓`);
+        const _vig=nuevos.filter(n=>n.estado==='Vigente').length;
+        toast(`${importados} registros importados al padrón ✓ (${_vig} vigentes, ${importados-_vig} bajas desde ${fmtF(PADRON_CORTE_BAJAS)}`+(_omitidosBaja?`; ${_omitidosBaja} bajas anteriores omitidas)`:')'),8000);
       }
       renderContent();
       // Aviso automático: ¿hay gente nueva del padrón que corresponde a alguna INDUCCION
@@ -3268,7 +3233,7 @@ function renderConfig(){
       La restauraci\u00f3n <strong>no borra</strong>: inserta o actualiza por id y conserva lo que hoy exista.
     </div>
   </div>
-  <div class="config-section"><div class="config-title">Unidades de negocio<span style="display:flex;gap:6px"><button class="btn-sm" style="font-size:11px;padding:4px 9px;background:#854F0B;color:#fff" onclick="limpiarEstructuraObsoleta()" title="Borra de la base las UN y sectores marcados (o)">🧹 Quitar los (o)</button><button class="btn-green" style="font-size:11px;padding:4px 9px" onclick="addUN()">+ Agregar</button></span></div><div class="tag-list">${unTags}</div></div>
+  <div class="config-section"><div class="config-title">Unidades de negocio<button class="btn-green" style="font-size:11px;padding:4px 9px" onclick="addUN()">+ Agregar</button></div><div class="tag-list">${unTags}</div></div>
   <div class="config-section"><div class="config-title">Departamentos<button class="btn-green" style="font-size:11px;padding:4px 9px" onclick="addDepto()">+ Agregar</button></div><div style="font-size:11px;color:#888;margin-bottom:6px">Los departamentos se cargan automáticamente desde el padrón. También podés agregar manualmente.</div><div class="tag-list scrollable">${deptTags}</div></div>
   <div class="config-section"><div class="config-title">Sectores<button class="btn-green" style="font-size:11px;padding:4px 9px" onclick="addSector()">+ Agregar</button></div><div class="tag-list scrollable">${secTags}</div></div>
   <div class="config-section"><div class="config-title">Tipos de capacitación<button class="btn-green" style="font-size:11px;padding:4px 9px" onclick="addTipo()">+ Nuevo tipo</button></div>${tipoRows}</div>
@@ -3633,7 +3598,9 @@ function buildDetail(id,resetScroll){
     completo:false,nota:null,fecha_evaluacion:null
   },true,a.length+i));  // índice comienza después de los de la lista
   // Faltantes de la lista (en lista pero sin completar)
-  const filasListaSinCompletar=a.filter(x=>!x.completo).map((x,i)=>buildRow(x,false,i));
+  // Mismo criterio que metricas(): no completaron Y no están de baja / no vigentes.
+  const _exBaja=M.excluidosBajaSet||new Set();
+  const filasListaSinCompletar=a.filter(x=>!(x.completo&&(!esInduccion||x.nota!=null))&&!_exBaja.has(String(x.legajo))).map((x,i)=>buildRow(x,false,i));
 
   const emptyMsg=`<div style="background:#f4f4f2;border-radius:8px;padding:10px;text-align:center;font-size:11px;color:#888;margin-top:6px">${canManageParticipants()?'Sin asistentes. Importá desde Excel o registrá con ✍ Papel.':'Sin asistentes registrados.'}</div>`;
 
@@ -6656,28 +6623,6 @@ function delDepto(nombre){
 }
 
 async function addUN(){if(!isAdmin())return;const n=prompt('Nombre de la nueva UN:');if(!n||!n.trim())return;if(uns.find(u=>u.nombre===n.trim())){toast('Ya existe');return;}try{const r=await api('POST','unidades_negocio',{nombre:n.trim()},'');const nv=Array.isArray(r)?r[0]:r;if(nv)uns.push(nv);populateFilters();renderContent();toast('UN agregada');}catch(e){toast('Error');}}
-async function limpiarEstructuraObsoleta(){
-  if(!isAdmin()){toast('Sin permisos');return;}
-  if(!puedeBorrar()) return;
-  try{
-    // Se consulta la base directamente: en memoria ya están ocultos
-    const [unDB,secDB]=await Promise.all([getAll('unidades_negocio','?order=nombre.asc'),getAll('sectores','?order=nombre.asc')]);
-    const unObs=unDB.filter(u=>esObsoleto(u.nombre));
-    const secObs=secDB.filter(x=>esObsoleto(x.nombre)||esObsoleto(x.un));
-    if(!unObs.length&&!secObs.length){toast('No hay UN ni sectores marcados (o)');return;}
-    const lista=(a,f)=>a.slice(0,25).map(f).join('\n')+(a.length>25?`\n… y ${a.length-25} más`:'');
-    let msg=`Se van a borrar de la base:\n\n`;
-    if(unObs.length) msg+=`${unObs.length} UN:\n${lista(unObs,u=>'• '+u.nombre)}\n\n`;
-    if(secObs.length) msg+=`${secObs.length} sector(es):\n${lista(secObs,x=>'• '+x.nombre+' ('+x.un+')')}\n\n`;
-    msg+='Los empleados del padrón y las capacitaciones NO se tocan. ¿Continuar?';
-    if(!confirm(msg)) return;
-    const borrarIds=async(tabla,ids)=>{for(let i=0;i<ids.length;i+=100) await api('DELETE',tabla,'',`?id=in.(${ids.slice(i,i+100).join(',')})`);};
-    if(secObs.length) await borrarIds('sectores',secObs.map(x=>x.id));
-    if(unObs.length) await borrarIds('unidades_negocio',unObs.map(u=>u.id));
-    quitarObsoletosEnMemoria(); populateFilters(); renderContent();
-    toast(`✓ Borrados ${unObs.length} UN y ${secObs.length} sectores (o)`);
-  }catch(e){alert('No se pudo completar la limpieza:\n\n'+((e&&e.message)||String(e)));}
-}
 async function delUN(id,nombre){if(!isAdmin()||!confirm(`¿Eliminar la UN "${nombre}"?`))return;try{await api('DELETE','unidades_negocio','',`?id=eq.${id}`);uns=uns.filter(u=>u.id!==id);populateFilters();renderContent();toast('UN eliminada');}catch(e){toast('Error');}}
 async function addSector(){if(!isAdmin())return;if(!uns.length){alert('Primero agregá una UN.');return;}const unN=prompt(`¿A qué UN pertenece?\nOpciones: ${uns.map(u=>u.nombre).join(', ')}`);if(!unN)return;const unReal=uns.find(u=>u.nombre.toLowerCase()===unN.trim().toLowerCase());if(!unReal){alert('UN no encontrada.');return;}const n=prompt('Nombre del sector:');if(!n||!n.trim())return;if(sectores.find(s=>s.nombre.toLowerCase()===n.trim().toLowerCase()&&s.un===unReal.nombre)){toast('Ya existe');return;}try{const r=await api('POST','sectores',{nombre:n.trim(),un:unReal.nombre},'');const nv=Array.isArray(r)?r[0]:r;if(nv)sectores.push(nv);populateFilters();renderContent();toast('Sector agregado');}catch(e){toast('Error');}}
 async function delSector(id,nombre){if(!isAdmin()||!confirm(`¿Eliminar "${nombre}"?`))return;try{await api('DELETE','sectores','',`?id=eq.${id}`);sectores=sectores.filter(s=>s.id!==id);populateFilters();renderContent();toast('Sector eliminado');}catch(e){toast('Error');}}
@@ -6693,7 +6638,7 @@ function _deptosDelPadronParaUN(un){
   return [...new Set(
     padron.filter(p=>!un||p.un===un)
       .map(p=>p.departamento||p.datos_extra?.Departamento)
-      .filter(d=>d&&!esObsoleto(d))
+      .filter(Boolean)
   )].sort();
 }
 function _parDeptosCheckboxHtml(i,un,selected){
@@ -8451,9 +8396,17 @@ function _abrirRegistroFirmas(c,qrDataUrl){
     filas+='<tr><td class="c">'+i+'</td><td></td><td></td><td></td><td></td><td></td></tr>';
   }
   const html='<!DOCTYPE html><html><head><meta charset="utf-8"><title>F10B03 - Registro de Capacitación</title><style>'
-    +'@page{size:A4 portrait;margin:10mm}'
+    // Hoja única en Carta o A4: size:auto respeta el papel elegido en el diálogo de impresión;
+    // margin:0 evita que el navegador agregue su línea de encabezado/pie (fecha, título, URL)
+    // y el margen real lo da el padding de .hoja. El alto total entra en Carta (279,4mm),
+    // la más baja de las dos; si algún texto largo lo excede, el script de abajo lo achica.
+    +'@page{size:auto;margin:0}'
     +'*{box-sizing:border-box;margin:0;padding:0}'
-    +'body{font-family:Arial,Helvetica,sans-serif;font-size:10px;color:#000;width:190mm}'
+    +'html,body{margin:0;padding:0;background:#fff}'
+    +'body{font-family:Arial,Helvetica,sans-serif;font-size:10px;color:#000}'
+    +'.hoja{width:190mm;margin:0 auto;padding-top:9mm;break-inside:avoid;page-break-inside:avoid;overflow:hidden}'
+    +'.campo,.hdr .titulo{white-space:nowrap;overflow:hidden}'
+    +'.campo .val{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}'
     +'table{border-collapse:collapse;width:100%}'
     +'td,th{border:1px solid #000;padding:2px 4px;vertical-align:middle}'
     +'.no-border td{border:none}'
@@ -8463,15 +8416,15 @@ function _abrirRegistroFirmas(c,qrDataUrl){
     +'.hdr .cod{width:30mm;border-left:1px solid #000;text-align:center;font-size:10px}'
     +'.hdr .cod div{padding:4px 2px}'
     +'.hdr .cod div:first-child{border-bottom:1px solid #000;font-weight:bold}'
-    +'.campos{display:flex;gap:0;margin-top:3mm}'
-    +'.campo{border:1px solid #000;padding:4px 6px;font-size:10px;min-height:8mm;display:flex;align-items:center}'
+    +'.campos{display:flex;gap:0;margin-top:2mm}'
+    +'.campo{border:1px solid #000;padding:3px 6px;font-size:10px;height:7.5mm;display:flex;align-items:center}'
     +'.campo b{margin-right:4px;white-space:nowrap}'
     +'.campo .val{border-bottom:1px solid #999;flex:1;min-height:12px;padding:0 4px;font-size:11px}'
-    +'.main{display:flex;margin-top:3mm;border:1.5px solid #000}'
+    +'.main{display:flex;margin-top:2mm;border:1.5px solid #000}'
     +'.col-tipo{width:42mm;border-right:1px solid #000}'
     +'.col-tipo .tit{background:#e8e8e8;font-weight:bold;text-align:center;padding:4px 2px;border-bottom:1px solid #000;font-size:9px}'
     +'.col-tipo .dc{font-size:8px;font-style:italic;text-align:center;padding:2px;border-bottom:1px solid #000;color:#444}'
-    +'.tipo-item{display:flex;align-items:center;gap:5px;padding:5px 6px;border-bottom:1px solid #000;font-size:10px}'
+    +'.tipo-item{display:flex;align-items:center;gap:5px;padding:4px 6px;border-bottom:1px solid #000;font-size:10px}'
     +'.tipo-item:last-child{border-bottom:none}'
     +'.chk{display:inline-block;width:11px;height:11px;border:1.5px solid #000;flex-shrink:0}'
     +'.col-cont{flex:1;display:flex;flex-direction:column}'
@@ -8480,20 +8433,21 @@ function _abrirRegistroFirmas(c,qrDataUrl){
     +'.tema .val{border-bottom:1px solid #999;flex:1;min-height:12px}'
     +'.qr-cont{display:flex;flex:1}'
     +'.qr-box{width:52mm;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:4px}'
-    +'.qr-box img{width:44mm;height:44mm}'
+    +'.qr-box img{width:40mm;height:40mm}'
+    +'.contenido{max-height:46mm;overflow:hidden}'
     +'.qr-box .cap{font-size:8px;text-align:center;color:#333;margin-top:2px}'
     +'.contenido{flex:1;padding:4px 6px;font-size:9px}'
     +'.contenido b{display:block;margin-bottom:2px;font-size:9px}'
-    +'.tabla-firmas{margin-top:3mm}'
-    +'.tabla-firmas th{background:#e8e8e8;font-size:9px;padding:3px 2px;text-align:center}'
-    +'.tabla-firmas td{height:7.2mm;font-size:10px}'
+    +'.tabla-firmas{margin-top:2mm}'
+    +'.tabla-firmas th{background:#e8e8e8;font-size:9px;padding:2px;text-align:center}'
+    +'.tabla-firmas td{height:6.8mm;font-size:10px}'
     +'.tabla-firmas .c{text-align:center;width:8mm}'
-    +'.pie{margin-top:3mm}'
-    +'.pie th{background:#e8e8e8;font-size:9px;text-align:center;padding:3px}'
-    +'.pie td{height:8mm;font-size:9px}'
+    +'.pie{margin-top:2mm}'
+    +'.pie th{background:#e8e8e8;font-size:9px;text-align:center;padding:2px}'
+    +'.pie td{height:7mm;font-size:9px}'
     +'.pie .lbl{width:26mm;background:#f2f2f2;font-weight:bold;text-align:center}'
     +'@media print{body{-webkit-print-color-adjust:exact;print-color-adjust:exact}}'
-    +'</style></head><body>'
+    +'</style></head><body><div class="hoja" id="hoja">'
     +'<div class="hdr"><div class="logo"><img src="'+LOGO_EMA_B64+'" alt="EMA Servicios"></div><div class="titulo">REGISTRO DE CAPACITACI\u00d3N</div><div class="cod"><div>F10B03</div><div>REV. 6</div></div></div>'
     +'<div class="campos"><div class="campo" style="flex:1.2"><b>FECHA:</b><span class="val">'+esc(fechaTxt)+'</span></div><div class="campo" style="flex:1;border-left:none"><b>CANT. DE HORAS:</b><span class="val">'+esc(horasTxt)+'</span></div></div>'
     +'<div class="campos" style="margin-top:0"><div class="campo" style="flex:1.2;border-top:none"><b>UNIDAD DE NEGOCIO:</b><span class="val">'+esc(unTxt)+'</span></div><div class="campo" style="flex:1;border-left:none;border-top:none"><b>SECTOR:</b><span class="val"></span></div></div>'
@@ -8511,6 +8465,13 @@ function _abrirRegistroFirmas(c,qrDataUrl){
     +'<tr><td class="lbl">ACLARACI\u00d3N</td><td></td><td></td><td></td></tr>'
     +'<tr><td class="lbl">FECHA</td><td></td><td></td><td></td></tr>'
     +'</tbody></table>'
+    +'</div>'
+    // Ajuste de seguridad: si el contenido supera el alto útil de una hoja Carta
+    // (279,4mm - 9mm arriba - 8mm abajo), se reduce proporcionalmente para que nunca pase a 2 hojas.
+    +'<script>(function(){function fit(){var h=document.getElementById("hoja");if(!h)return;h.style.zoom="";'
+    +'var mm=96/25.4,lim=(279.4-8)*mm,alto=h.getBoundingClientRect().height;'
+    +'if(alto>lim){h.style.zoom=(lim/alto).toFixed(3);}}'
+    +'fit();window.addEventListener("load",fit);window.addEventListener("beforeprint",fit);})();<\/script>'
     +'</body></html>';
   const w=window.open('','_blank','width=820,height=980');
   if(!w){toast('El navegador bloque\u00f3 la ventana emergente');return;}

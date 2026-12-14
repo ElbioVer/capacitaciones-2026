@@ -4754,6 +4754,9 @@ function filtrarAsistentes(vista, capId){
     else newTitle='Todos';
     titleEl.textContent=newTitle;
   }
+  // Re-aplicar el filtro de F. Antigüedad sobre las filas nuevas de la vista
+  const _fd=document.getElementById(`filtro-antig-desde-${capId}`), _fh=document.getElementById(`filtro-antig-hasta-${capId}`);
+  if((_fd&&_fd.value)||(_fh&&_fh.value)) aplicarFiltroAntiguedad(capId);
 }
 
 // ===== FILTRO DE F. ANTIGÜEDAD (Rango de fechas) =====
@@ -4807,16 +4810,17 @@ function aplicarFiltroAntiguedad(capId){
     }
   }
 
-  // Actualizar contador del botón "Eliminar seleccionados" para mostrar solo los visibles
-  const btnEliminar=document.getElementById(`btn-elim-sel-${capId}`);
-  if(btnEliminar){
-    const seleccionados=Array.from(tbody.querySelectorAll('.chk-asis-item:checked')).filter(chk=>chk.closest('tr').style.display!=='none').length;
-    if(seleccionados>0){
-      btnEliminar.textContent=`🗑 Eliminar seleccionados (${seleccionados})`;
-      btnEliminar.style.display='';
-    } else {
-      btnEliminar.style.display='none';
-    }
+  // Las filas que quedan ocultas por el filtro se destildan, así los botones
+  // (Pasar seleccionados / Excluir / Eliminar) solo actúan sobre lo que se ve.
+  const _sel=getAsisSel(capId), _psel=getPadronSel(capId);
+  tbody.querySelectorAll('.chk-asis-item').forEach(c=>{ if(!_chkFilaVisible(c)&&c.checked){ c.checked=false; _sel.delete(Number(c.value)); } });
+  tbody.querySelectorAll('.chk-padron-sel').forEach(c=>{ if(!_chkFilaVisible(c)&&c.checked){ c.checked=false; _psel.delete(String(c.value)); } });
+  actualizarContadorAsis(capId);
+  actualizarContadorPadron(capId);
+  const _chkTodos=document.getElementById(`chk-todos-asis-${capId}`);
+  if(_chkTodos){
+    const _vis=[...tbody.querySelectorAll('.chk-asis-item, .chk-padron-sel')].filter(_chkFilaVisible);
+    _chkTodos.checked=_vis.length>0&&_vis.every(c=>c.checked);
   }
 }
 
@@ -4843,22 +4847,31 @@ function toggleSelAsis(aid,capId,checked){
   if(checked) sel.add(aid); else sel.delete(aid);
   actualizarContadorAsis(capId);
 }
+// true si la fila del checkbox está visible (no oculta por el filtro de F. Antigüedad)
+function _chkFilaVisible(c){ const tr=c.closest('tr'); return !tr||tr.style.display!=='none'; }
 function toggleTodosAsis(chk,capId){
   const marcar=chk.checked;
   const tbody=document.getElementById(`tbody-asis-${capId}`);
   const padronItems=tbody?[...tbody.querySelectorAll('.chk-padron-sel')]:[];
-  // En la vista "No en lista" solo hay filas del padrón (selección por legajo).
+  // Solo se tildan las filas que se ven (respeta el filtro de F. Antigüedad).
+  // Las filas ocultas se destildan para que no queden seleccionadas "a escondidas".
   if(padronItems.length){
     const psel=getPadronSel(capId);
-    padronItems.forEach(c=>{ const v=String(c.value); if(marcar) psel.add(v); else psel.delete(v); c.checked=marcar; });
+    padronItems.forEach(c=>{
+      const v=String(c.value);
+      const on=marcar&&_chkFilaVisible(c);
+      if(on) psel.add(v); else psel.delete(v);
+      c.checked=on;
+    });
     actualizarContadorPadron(capId);
     return;
   }
   const sel=getAsisSel(capId);
-  document.querySelectorAll(`#tbody-asis-${capId} .chk-asis-item`).forEach(c=>{
+  (tbody?[...tbody.querySelectorAll('.chk-asis-item')]:[]).forEach(c=>{
     const v=Number(c.value);
-    if(marcar) sel.add(v); else sel.delete(v);
-    c.checked=marcar;
+    const on=marcar&&_chkFilaVisible(c);
+    if(on) sel.add(v); else sel.delete(v);
+    c.checked=on;
   });
   actualizarContadorAsis(capId);
 }

@@ -1355,10 +1355,41 @@ function tipoBadge(codigo){
 }
 
 // Alias para uso en cards/listados
-function getMetricasCard(cap){return metricas(cap);}
+function getMetricasCard(cap){return metricasFiltro(cap);}
+
+// Depto / UN de una persona (asistente o fila del padrón). Primero el dato del registro,
+// si falta se toma del padrón.
+function _deptoPersona(x){
+  let d=x&&(x.departamento||x.sector||(x.datos_extra&&(x.datos_extra.Departamento||x.datos_extra.departamento)))||'';
+  if(!d&&x&&x.legajo!=null){const emp=padron.find(p=>String(p.legajo)===String(x.legajo));if(emp)d=emp.departamento||(emp.datos_extra&&emp.datos_extra.Departamento)||'';}
+  return d;
+}
+function _unPersona(x){
+  let u=x&&x.un||'';
+  if(!u&&x&&x.legajo!=null){const emp=padron.find(p=>String(p.legajo)===String(x.legajo));if(emp)u=emp.un||'';}
+  return u;
+}
+// Métricas de la capacitación restringidas a lo elegido en los filtros UN / Depto de la cabecera.
+// Sin filtro de Depto (y sin UN que recorte una cap global) devuelve las métricas completas.
+function metricasFiltro(cap){
+  const M=metricas(cap);
+  const sec=fltSec||'';
+  const un=(fltUN&&cap.un!==fltUN)?fltUN:'';  // UN solo recorta si la cap no es ya de esa UN
+  if(!sec&&!un) return M;
+  const ok=x=>(!sec||_deptoPersona(x)===sec)&&(!un||_unPersona(x)===un);
+  const lista=M.lista.filter(ok);
+  const comp=lista.filter(x=>x.completo&&(!M.esInd||x.nota!=null)).length;
+  const exBaja=lista.filter(x=>M.excluidosBajaSet.has(String(x.legajo))).length;
+  const esperados=lista.length-exBaja;
+  const padronNoEnLista=M.padronNoEnLista.filter(ok);
+  const faltantes=(esperados-comp)+padronNoEnLista.length;
+  const pct=esperados?Math.round(comp/esperados*100):0;
+  return Object.assign({},M,{lista,comp,esperados,faltantes,padronNoEnLista,pct,
+    posibles:M.padronRef.filter(ok).length,legajosEnLista:new Set(lista.map(x=>String(x.legajo))),filtradoPor:sec||un});
+}
 
 function capCard(cap){
-  const m=metricas(cap);
+  const m=metricasFiltro(cap);
   const a=m.lista;
   const esInd=m.esInd;
   const comp=m.comp;
@@ -1389,7 +1420,7 @@ function capCard(cap){
       ${_ffin?`<span style="font-size:10px;color:#888">Fin: ${fmtF(_ffin)}</span>`:''}
       ${iconos.length?`<span style="color:#888">${iconos.join(' ')}</span>`:''}
     </div>
-    <div class="cap-asist"><span class="asist-nums">${comp} / ${esp} completaron${cap.lista_cerrada?' <span style="font-size:9px;color:#1D9E75;font-weight:700">🔒</span>':''}</span><span class="asist-pct">${pct}%</span></div>
+    <div class="cap-asist"><span class="asist-nums">${comp} / ${esp} completaron${m.filtradoPor?` <span style="font-size:9px;color:#185FA5;font-weight:600" title="Valores solo de lo elegido en los filtros de la cabecera">· ${esc(m.filtradoPor)}</span>`:''}${cap.lista_cerrada?' <span style="font-size:9px;color:#1D9E75;font-weight:700">🔒</span>':''}</span><span class="asist-pct">${pct}%</span></div>
     <div class="progress-bar" style="margin-top:4px"><div class="progress-fill ${sFill(estadoCap(cap),pct)}" style="width:${Math.min(pct,100)}%"></div></div>
   </div>`;
 }
@@ -3692,6 +3723,9 @@ function buildDetail(id,resetScroll){
       ${canManageParticipants()?`<button class="btn-asis-filter" id="btn-elim-sel-${id}" onclick="eliminarAsisSeleccionados(${id})" style="display:${getAsisSel(id).size>0?'':'none'};font-size:11px;padding:4px 10px;border-radius:6px;border:1px solid #B91C1C;background:#B91C1C;color:#fff;cursor:pointer;font-weight:600" title="Eliminar los participantes tildados">
         🗑 Eliminar seleccionados (<span id="lbl-cant-sel-${id}">${getAsisSel(id).size}</span>)
       </button>`:''}
+      ${isAdmin()?`<button class="btn-asis-filter" id="btn-regsel-${id}" onclick="imprimirRegistroSeleccionados(${id})" style="display:${(getAsisSel(id).size+getPadronSel(id).size)>0?'':'none'};font-size:11px;padding:4px 10px;border-radius:6px;border:1px solid #1a2f6e;background:#1a2f6e;color:#fff;cursor:pointer;font-weight:600" title="Imprimir el registro F10B03 con los participantes tildados ya cargados">
+        🖨 Registro con seleccionados (<span id="lbl-cant-regsel-${id}">${getAsisSel(id).size+getPadronSel(id).size}</span>)
+      </button>`:''}
       ${canManageParticipants()?`<button class="btn-asis-filter" id="btn-excluir-sel-${id}" onclick="excluirPadronSeleccionados(${id})" style="display:${getPadronSel(id).size>0?'':'none'};font-size:11px;padding:4px 10px;border-radius:6px;border:1px solid #B91C1C;background:#fff;color:#B91C1C;cursor:pointer;font-weight:600" title="Excluir del padron (restaurable desde Excluidos) los tildados con sticker Padron">
         🚫 Excluir de capacitación (<span id="lbl-cant-xsel-${id}">${getPadronSel(id).size}</span>)
       </button>`:''}
@@ -4755,6 +4789,7 @@ function filtrarAsistentes(vista, capId){
   if(pasarSelBtn) pasarSelBtn.style.display=(vista==='noenlista'&&_pselSet.size>0)?'':'none';
   const exclSelBtn=document.getElementById(`btn-excluir-sel-${capId}`);
   if(exclSelBtn) exclSelBtn.style.display=(_pselSet.size>0)?'':'none';
+  _actBtnRegSel(capId);
   const _chkTodos=document.getElementById(`chk-todos-asis-${capId}`);
   if(_chkTodos){
     const _items=[...tbody.querySelectorAll('.chk-asis-item'),...tbody.querySelectorAll('.chk-padron-sel')];
@@ -4872,6 +4907,13 @@ function toggleTodosAsis(chk,capId){
   const padronItems=tbody?[...tbody.querySelectorAll('.chk-padron-sel')]:[];
   // Solo se tildan las filas que se ven (respeta el filtro de F. Antigüedad).
   // Las filas ocultas se destildan para que no queden seleccionadas "a escondidas".
+  if(padronItems.length&&window[`_asisVista_${capId}`]==='faltantes'){
+    const psel=getPadronSel(capId), sel=getAsisSel(capId);
+    padronItems.forEach(c=>{const v=String(c.value);const on=marcar&&_chkFilaVisible(c);if(on)psel.add(v);else psel.delete(v);c.checked=on;});
+    (tbody?[...tbody.querySelectorAll('.chk-asis-item')]:[]).forEach(c=>{const v=Number(c.value);const on=marcar&&_chkFilaVisible(c);if(on)sel.add(v);else sel.delete(v);c.checked=on;});
+    actualizarContadorPadron(capId); actualizarContadorAsis(capId);
+    return;
+  }
   if(padronItems.length){
     const psel=getPadronSel(capId);
     padronItems.forEach(c=>{
@@ -4917,6 +4959,13 @@ function actualizarContadorPadron(capId){
   const lblX=document.getElementById(`lbl-cant-xsel-${capId}`);
   if(btnX) btnX.style.display=n>0?'':'none';
   if(lblX) lblX.textContent=n;
+  _actBtnRegSel(capId);
+}
+function _actBtnRegSel(capId){
+  const n=getAsisSel(capId).size+getPadronSel(capId).size;
+  const b=document.getElementById(`btn-regsel-${capId}`), l=document.getElementById(`lbl-cant-regsel-${capId}`);
+  if(b) b.style.display=n>0?'':'none';
+  if(l) l.textContent=n;
 }
 async function pasarSeleccionadosALista(capId){
   if(!canManageParticipants()) return;
@@ -4994,6 +5043,7 @@ function actualizarContadorAsis(capId){
     btn.textContent=`🗑 Eliminar seleccionados (${seleccionados})`;
   }
   if(lbl) lbl.textContent=seleccionados;
+  _actBtnRegSel(capId);
 }
 async function eliminarAsisSeleccionados(capId){
   if(!canManageParticipants()) return;
@@ -8421,8 +8471,24 @@ function imprimirQr(capId){
 // Logo EMA Servicios embebido (PNG optimizado, se usa en el registro F10B03)
 const LOGO_EMA_B64='data:image/png;base64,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';
 
+// ===== REGISTRO F10B03 CON PARTICIPANTES SELECCIONADOS (solo admin) =====
+function _dniDeCuil(cuil){const d=String(cuil||'').replace(/\D/g,'');return d.length===11?String(parseInt(d.slice(2,10),10)):'';}
+function imprimirRegistroSeleccionados(capId){
+  if(!isAdmin()){toast('Solo disponible para el administrador');return;}
+  const personas=[], vistos=new Set();
+  const add=(leg,nom,cuil,dni,dep)=>{const k=String(leg);if(vistos.has(k))return;vistos.add(k);
+    const emp=padron.find(p=>String(p.legajo)===k)||{};
+    const _cuil=cuil||emp.cuil||'';
+    personas.push({legajo:k,nombre:nom||emp.nombre||'',dni:dni||emp.dni||(emp.datos_extra&&(emp.datos_extra.DNI||emp.datos_extra.dni))||_dniDeCuil(_cuil),depto:dep||emp.departamento||(emp.datos_extra&&emp.datos_extra.Departamento)||''});};
+  getAsisSel(capId).forEach(aid=>{const x=asistentes.find(a=>a.id===aid);if(x)add(x.legajo,x.nombre,x.cuil,x.dni,x.departamento||x.sector);});
+  getPadronSel(capId).forEach(leg=>add(leg));
+  if(!personas.length){toast('No hay participantes seleccionados');return;}
+  personas.sort((a,b)=>String(a.nombre).localeCompare(String(b.nombre),'es'));
+  imprimirRegistroFirmas(capId,personas);
+}
+
 // ===== REGISTRO DE FIRMAS F10B03 (impresión A4 con QR) =====
-function imprimirRegistroFirmas(capId){
+function imprimirRegistroFirmas(capId,personas){
   const c=caps.find(x=>x.id===capId);if(!c)return;
   const url=location.origin+location.pathname+'?presencia='+capId;
   const gen=()=>{
@@ -8437,7 +8503,7 @@ function imprimirRegistroFirmas(capId){
       const dataUrl=canvas?canvas.toDataURL():(img?img.src:'');
       document.body.removeChild(tmp);
       if(!dataUrl){toast('No se pudo generar el QR');return;}
-      _abrirRegistroFirmas(c,dataUrl);
+      _abrirRegistroFirmas(c,dataUrl,personas);
     },200);
   };
   if(typeof QRCode==='undefined'){
@@ -8449,7 +8515,8 @@ function imprimirRegistroFirmas(capId){
   } else gen();
 }
 
-function _abrirRegistroFirmas(c,qrDataUrl){
+function _abrirRegistroFirmas(c,qrDataUrl,personas){
+  personas=Array.isArray(personas)?personas:[];
   // FECHA: se imprime la fecha del día (fecha de impresión), no la fecha de la capacitación
   const _hoy=new Date();
   const fechaTxt=String(_hoy.getDate()).padStart(2,'0')+'/'+String(_hoy.getMonth()+1).padStart(2,'0')+'/'+_hoy.getFullYear();
@@ -8460,10 +8527,16 @@ function _abrirRegistroFirmas(c,qrDataUrl){
   const redmineTxt=c.codigo_redmine?String(c.codigo_redmine):'';
   const tiposReg=['Remo','Inducción','Ambiente','SST','Cap. Externa','Varios','Cap. Calificación'];
   const tiposHtml=tiposReg.map(tp=>'<div class="tipo-item"><span class="chk"></span>'+tp+'</div>').join('');
-  let filas='';
-  for(let i=1;i<=20;i++){
-    filas+='<tr><td class="c">'+i+'</td><td></td><td></td><td></td><td></td><td></td></tr>';
-  }
+  // 20 renglones por hoja. Con participantes seleccionados se completan legajo, DNI y nombre
+  // y se generan tantas hojas como hagan falta.
+  const _POR_HOJA=20;
+  const _nHojas=Math.max(1,Math.ceil(personas.length/_POR_HOJA));
+  const _filasHoja=h=>{let f='';for(let i=1;i<=_POR_HOJA;i++){const n=h*_POR_HOJA+i;const p=personas[n-1];
+    f+=p?'<tr><td class="c">'+n+'</td><td class="c" style="width:auto">'+esc(p.legajo)+'</td><td class="c" style="width:auto">'+esc(p.dni||'')+'</td><td class="nom">'+esc(p.nombre)+'</td><td></td><td></td></tr>'
+        :'<tr><td class="c">'+n+'</td><td></td><td></td><td></td><td></td><td></td></tr>';}return f;};
+  // Sector: el Depto filtrado en la cabecera, o el único Depto de los seleccionados
+  const _depsSel=[...new Set(personas.map(p=>p.depto).filter(Boolean))];
+  const secTxt=personas.length?(fltSec||(_depsSel.length===1?_depsSel[0]:'')):'';
   const html='<!DOCTYPE html><html><head><meta charset="utf-8"><title>F10B03 - Registro de Capacitación</title><style>'
     // Hoja única en Carta o A4: size:auto respeta el papel elegido en el diálogo de impresión;
     // margin:0 evita que el navegador agregue su línea de encabezado/pie (fecha, título, URL)
@@ -8516,10 +8589,12 @@ function _abrirRegistroFirmas(c,qrDataUrl){
     +'.pie td{height:7mm;font-size:9px}'
     +'.pie .lbl{width:26mm;background:#f2f2f2;font-weight:bold;text-align:center}'
     +'@media print{body{-webkit-print-color-adjust:exact;print-color-adjust:exact}}'
-    +'</style></head><body><div class="hoja" id="hoja">'
+    +'.tabla-firmas .nom{font-size:9px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:70mm}'
+    +'.hoja+.hoja{break-before:page;page-break-before:always}'
+    +'</style></head><body>'+Array.from({length:_nHojas},(_,_h)=>'<div class="hoja">'
     +'<div class="hdr"><div class="logo"><img src="'+LOGO_EMA_B64+'" alt="EMA Servicios"></div><div class="titulo">REGISTRO DE CAPACITACI\u00d3N</div><div class="cod"><div>F10B03</div><div>REV. 6</div></div></div>'
     +'<div class="campos"><div class="campo" style="flex:1.2"><b>FECHA:</b><span class="val">'+esc(fechaTxt)+'</span></div><div class="campo" style="flex:1;border-left:none"><b>CANT. DE HORAS:</b><span class="val">'+esc(horasTxt)+'</span></div></div>'
-    +'<div class="campos" style="margin-top:0"><div class="campo" style="flex:1.2;border-top:none"><b>UNIDAD DE NEGOCIO:</b><span class="val">'+esc(unTxt)+'</span></div><div class="campo" style="flex:1;border-left:none;border-top:none"><b>SECTOR:</b><span class="val"></span></div></div>'
+    +'<div class="campos" style="margin-top:0"><div class="campo" style="flex:1.2;border-top:none"><b>UNIDAD DE NEGOCIO:</b><span class="val">'+esc(unTxt)+'</span></div><div class="campo" style="flex:1;border-left:none;border-top:none"><b>SECTOR:</b><span class="val">'+esc(secTxt)+'</span></div></div>'
     +'<div class="main">'
     +'<div class="col-tipo"><div class="tit">TIPO DE REGISTRO</div><div class="dc">Distribuci\u00f3n Controlada</div>'+tiposHtml+'</div>'
     +'<div class="col-cont">'
@@ -8528,18 +8603,18 @@ function _abrirRegistroFirmas(c,qrDataUrl){
     +'<div class="qr-box"><img src="'+qrDataUrl+'" alt="QR"><div class="cap">Escane\u00e1 el QR para registrar tu asistencia</div></div>'
     +'<div class="contenido" style="display:flex;flex-direction:column;justify-content:flex-start"><div style="color:#E30613;font-weight:bold;font-size:11px;line-height:1.4;padding-top:2px;margin-bottom:4px">'+esc(tituloTxt)+(redmineTxt?' – '+esc(redmineTxt):'')+'</div>'+(c.obs?'<div style="font-size:9px;line-height:1.3;white-space:pre-wrap;word-break:break-word">'+esc(c.obs)+'</div>':'')+'</div>'
     +'</div></div></div>'
-    +'<table class="tabla-firmas"><thead><tr><th style="width:8mm">N\u00ba</th><th style="width:18mm">LEGAJO</th><th style="width:24mm">DNI</th><th>APELLIDO Y NOMBRES</th><th style="width:38mm">FIRMA</th><th style="width:14mm">CALIF.</th></tr></thead><tbody>'+filas+'</tbody></table>'
+    +'<table class="tabla-firmas"><thead><tr><th style="width:8mm">N\u00ba</th><th style="width:18mm">LEGAJO</th><th style="width:24mm">DNI</th><th>APELLIDO Y NOMBRES</th><th style="width:38mm">FIRMA</th><th style="width:14mm">CALIF.</th></tr></thead><tbody>'+_filasHoja(_h)+'</tbody></table>'
     +'<table class="pie"><thead><tr><th style="width:26mm"></th><th>EXPOSITOR</th><th>GCIA/RESP</th><th>RRHH</th></tr></thead><tbody>'
     +'<tr><td class="lbl">FIRMA</td><td></td><td></td><td></td></tr>'
     +'<tr><td class="lbl">ACLARACI\u00d3N</td><td></td><td></td><td></td></tr>'
     +'<tr><td class="lbl">FECHA</td><td></td><td></td><td></td></tr>'
     +'</tbody></table>'
-    +'</div>'
+    +'</div>').join('')
     // Ajuste de seguridad: si el contenido supera el alto útil de una hoja Carta
     // (279,4mm - 9mm arriba - 8mm abajo), se reduce proporcionalmente para que nunca pase a 2 hojas.
-    +'<script>(function(){function fit(){var h=document.getElementById("hoja");if(!h)return;h.style.zoom="";'
+    +'<script>(function(){function fit(){var hs=document.querySelectorAll(".hoja");for(var i=0;i<hs.length;i++){var h=hs[i];h.style.zoom="";'
     +'var mm=96/25.4,lim=(279.4-8)*mm,alto=h.getBoundingClientRect().height;'
-    +'if(alto>lim){h.style.zoom=(lim/alto).toFixed(3);}}'
+    +'if(alto>lim){h.style.zoom=(lim/alto).toFixed(3);}}}'
     +'fit();window.addEventListener("load",fit);window.addEventListener("beforeprint",fit);})();<\/script>'
     +'</body></html>';
   const w=window.open('','_blank','width=820,height=980');
